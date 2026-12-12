@@ -3,6 +3,63 @@ set -euo pipefail
 
 VAULT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/vps-deploy"
 VAULT_FILE="${VAULT_DIR}/secrets.env.age"
+VAULT_TMP=""
+
+# Vault entries kept locally but not pushed as repo secrets.
+META_KEYS=(CI_WORKFLOW_REF GITLAB_USERNAME)
+# Vault entries pushed to the target repo as GitHub Actions secrets (allowlist).
+SECRET_KEYS=(
+  GITLAB_REGISTRY_USER
+  GITLAB_REGISTRY_TOKEN
+  TS_OAUTH_CLIENT_ID
+  TS_OAUTH_SECRET
+  VPS_TAILSCALE_IP
+  COOLIFY_TOKEN
+)
+
+trap '[[ -n "$VAULT_TMP" ]] && rm -f "$VAULT_TMP"' EXIT
+
+is_known_key() {
+  local candidate="$1" k
+  for k in "${META_KEYS[@]}" "${SECRET_KEYS[@]}"; do
+    [[ "$k" == "$candidate" ]] && return 0
+  done
+  return 1
+}
+
+# Validate the vault variables currently set in the environment.
+# Prints every problem found and returns non-zero if there were any.
+validate_vault_vars() {
+  local status=0 key val
+  local re_ref='^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml@[A-Za-z0-9_./-]+$'
+  local re_user='^[a-z0-9_.-]+$'
+  local re_ip='^100\.([0-9]{1,3}\.){2}[0-9]{1,3}$'
+
+  for key in "${META_KEYS[@]}" "${SECRET_KEYS[@]}"; do
+    val="${!key-}"
+    if [[ -z "$val" ]]; then
+      echo "  - ${key} is empty" >&2
+      status=1
+    elif [[ "$val" == *[[:cntrl:]]* ]]; then
+      echo "  - ${key} contains control characters" >&2
+      status=1
+    fi
+  done
+
+  if [[ -n "${CI_WORKFLOW_REF-}" && ! "$CI_WORKFLOW_REF" =~ $re_ref ]]; then
+    echo "  - CI_WORKFLOW_REF must look like owner/repo/.github/workflows/file.yml@ref" >&2
+    status=1
+  fi
+  if [[ -n "${GITLAB_USERNAME-}" && ! "$GITLAB_USERNAME" =~ $re_user ]]; then
+    echo "  - GITLAB_USERNAME may only contain a-z, 0-9, '_', '.', '-'" >&2
+    status=1
+  fi
+  if [[ -n "${VPS_TAILSCALE_IP-}" && ! "$VPS_TAILSCALE_IP" =~ $re_ip ]]; then
+    echo "  - VPS_TAILSCALE_IP must be a Tailscale address (100.x.x.x)" >&2
+    status=1
+  fi
+  return "$status"
+}
 
 for cmd in gh age base64 tr; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -22,6 +79,15 @@ EOF
 }
 
 init_vault() {
+  local reply
+  if [[ -f "$VAULT_FILE" ]]; then
+    read -r -p "A vault already exists at ${VAULT_FILE}. Replace it? [y/N] " reply
+    if [[ ! "$reply" =~ ^[Yy]$ ]]; then
+      echo "Aborted; existing vault left untouched." >&2
+      exit 1
+    fi
+  fi
+
   echo "Creating encrypted deploy vault at: $VAULT_FILE"
   echo
 
@@ -35,9 +101,18 @@ init_vault() {
   read -r -s -p "COOLIFY_TOKEN (deploy-only): " COOLIFY_TOKEN; echo
   echo
 
+  GITLAB_USERNAME="$(printf '%s' "$GITLAB_USERNAME" | tr '[:upper:]' '[:lower:]')"
+  if ! validate_vault_vars; then
+    echo "Error: fix the problems above and re-run --init. Nothing was written." >&2
+    exit 1
+  fi
+
   mkdir -p "$VAULT_DIR"
   chmod 700 "$VAULT_DIR"
 
+  # Encrypt to a temp file, then move into place, so a failed or interrupted
+  # run never leaves a truncated vault (or destroys the previous one).
+  VAULT_TMP="$(mktemp "${VAULT_DIR}/.secrets.env.age.XXXXXX")"
   (
     umask 077
     printf '%s\n' \
@@ -49,10 +124,13 @@ init_vault() {
       "TS_OAUTH_SECRET=${TS_OAUTH_SECRET}" \
       "VPS_TAILSCALE_IP=${VPS_TAILSCALE_IP}" \
       "COOLIFY_TOKEN=${COOLIFY_TOKEN}" \
-      | age -p -o "$VAULT_FILE"
+      | age -p -o "$VAULT_TMP"
   )
+  chmod 600 "$VAULT_TMP"
+  mv -f "$VAULT_TMP" "$VAULT_FILE"
+  VAULT_TMP=""
 
-  echo "Vault saved and locked (chmod 600): $VAULT_FILE"
+  echo "Vault saved and locked (mode 600): $VAULT_FILE"
 }
 
 DRY_RUN=false
@@ -125,38 +203,44 @@ else
   echo "Unlocking vault to push secrets to ${REPO_SLUG}..."
 fi
 
-CI_WORKFLOW_REF=""
-GITLAB_USERNAME=""
-SECRETS_SEEN=0
+for key in "${META_KEYS[@]}" "${SECRET_KEYS[@]}"; do
+  printf -v "$key" '%s' ""
+done
 
-while IFS='=' read -r key val; do
-  val="${val%$'\r'}"
-  [[ -z "$key" ]] && continue
+# Decrypt fully and validate BEFORE touching the target repo, so a bad vault
+# can never leave the repo with a half-updated set of secrets.
+if ! VAULT_PLAIN="$(age -d "$VAULT_FILE")"; then
+  echo "Error: could not decrypt ${VAULT_FILE} (wrong passphrase or corrupt file)." >&2
+  exit 1
+fi
 
-  case "$key" in
-    CI_WORKFLOW_REF)
-      CI_WORKFLOW_REF="$val"
-      continue
-      ;;
-    GITLAB_USERNAME)
-      GITLAB_USERNAME="$(printf '%s' "$val" | tr '[:upper:]' '[:lower:]')"
-      continue
-      ;;
-  esac
+while IFS= read -r line; do
+  line="${line%$'\r'}"
+  [[ "$line" == *=* ]] || continue
+  key="${line%%=*}"
+  val="${line#*=}"
+  if is_known_key "$key"; then
+    printf -v "$key" '%s' "$val"
+  else
+    echo "  [warn] Ignoring unknown vault entry: ${key}" >&2
+  fi
+done <<< "$VAULT_PLAIN"
+unset VAULT_PLAIN
 
+GITLAB_USERNAME="$(printf '%s' "$GITLAB_USERNAME" | tr '[:upper:]' '[:lower:]')"
+if ! validate_vault_vars; then
+  echo "Error: vault has missing or invalid entries (listed above). Re-run with --init." >&2
+  exit 1
+fi
+
+for key in "${SECRET_KEYS[@]}"; do
   if [[ "$DRY_RUN" == "true" ]]; then
     echo "  [dry-run] Would set secret: $key"
   else
-    printf '%s' "$val" | gh secret set "$key" --repo "$REPO_SLUG"
+    printf '%s' "${!key}" | gh secret set "$key" --repo "$REPO_SLUG"
     echo "  [ok] Secret set: $key"
   fi
-  SECRETS_SEEN=$((SECRETS_SEEN + 1))
-done < <(age -d "$VAULT_FILE")
-
-if [[ "$SECRETS_SEEN" -ne 6 || -z "$GITLAB_USERNAME" || -z "$CI_WORKFLOW_REF" ]]; then
-  echo "Error: Vault decryption failed or vault is missing required entries." >&2
-  exit 1
-fi
+done
 
 if [[ "$DRY_RUN" == "true" ]]; then
   echo "  [dry-run] Would set secret: COOLIFY_APP_UUID"
@@ -234,7 +318,7 @@ echo "Pushing .github/workflows/deploy.yml to ${REPO_SLUG} (${DEFAULT_BRANCH})..
 gh api "${API_ARGS[@]}" --silent
 
 echo
-echo "Done! All 7 secrets and the caller workflow are live."
+echo "Done! All $(( ${#SECRET_KEYS[@]} + 1 )) secrets and the caller workflow are live."
 echo "  Repo:     https://github.com/${REPO_SLUG}"
 echo "  Workflow: ${CI_WORKFLOW_REF}"
 echo "  Image:    ${IMAGE_NAME}"
