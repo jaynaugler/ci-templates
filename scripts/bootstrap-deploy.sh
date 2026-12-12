@@ -4,6 +4,8 @@ set -euo pipefail
 VAULT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/vps-deploy"
 VAULT_FILE="${VAULT_DIR}/secrets.env.age"
 VAULT_TMP=""
+WORKFLOW_PATH=".github/workflows/deploy.yml"
+PR_BRANCH="ci/wire-coolify-deploy"
 
 # Vault entries kept locally but not pushed as repo secrets.
 META_KEYS=(CI_WORKFLOW_REF GITLAB_USERNAME)
@@ -16,8 +18,44 @@ SECRET_KEYS=(
   VPS_TAILSCALE_IP
   COOLIFY_TOKEN
 )
+# Entries that are never echoed when typed.
+SENSITIVE_KEYS=(GITLAB_REGISTRY_TOKEN TS_OAUTH_SECRET COOLIFY_TOKEN)
 
 trap '[[ -n "$VAULT_TMP" ]] && rm -f "$VAULT_TMP"' EXIT
+
+# In bash 5.2+ an '&' in a ${var//pat/repl} replacement is special; make
+# template substitution literal.
+shopt -u patsub_replacement 2>/dev/null || true
+
+for cmd in gh age base64 tr diff mktemp; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "Error: '$cmd' is required but not installed." >&2
+    exit 1
+  fi
+done
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") [OPTIONS]
+
+With no options, pushes the deploy secrets and a caller workflow to a repo.
+
+Options:
+  --init         Create or replace the encrypted local credentials vault
+                 (${VAULT_FILE})
+  --rotate KEY   Update a single vault entry without re-entering the rest.
+                 KEY is one of: ${META_KEYS[*]} ${SECRET_KEYS[*]}
+  --dry-run      Show what would change (secrets, existing-file diff,
+                 generated workflow) without modifying GitHub
+  --pr           Propose ${WORKFLOW_PATH} via a pull request
+                 (branch ${PR_BRANCH}) instead of committing to the
+                 default branch; use this for protected branches
+  --yes, -y      Don't ask before replacing an existing ${WORKFLOW_PATH}
+  --help, -h     Show this help message
+EOF
+}
+
+# ---------------------------------------------------------------- helpers ---
 
 is_known_key() {
   local candidate="$1" k
@@ -26,6 +64,16 @@ is_known_key() {
   done
   return 1
 }
+
+is_sensitive() {
+  local candidate="$1" k
+  for k in "${SENSITIVE_KEYS[@]}"; do
+    [[ "$k" == "$candidate" ]] && return 0
+  done
+  return 1
+}
+
+to_lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 
 # Validate the vault variables currently set in the environment.
 # Prints every problem found and returns non-zero if there were any.
@@ -61,109 +109,79 @@ validate_vault_vars() {
   return "$status"
 }
 
-for cmd in gh age base64 tr; do
-  if ! command -v "$cmd" >/dev/null 2>&1; then
-    echo "Error: '$cmd' is required but not installed." >&2
-    exit 1
-  fi
-done
-
-usage() {
-  cat <<EOF
-Usage: $(basename "$0") [--init | --dry-run | --help]
-
-  --init     Create or rotate the encrypted local credentials vault (${VAULT_FILE})
-  --dry-run  Preview the generated .github/workflows/deploy.yml without pushing to GitHub
-  --help     Show this help message
-EOF
+clear_vault_vars() {
+  local key
+  for key in "${META_KEYS[@]}" "${SECRET_KEYS[@]}"; do
+    printf -v "$key" '%s' ""
+  done
 }
 
-init_vault() {
-  local reply
-  if [[ -f "$VAULT_FILE" ]]; then
-    read -r -p "A vault already exists at ${VAULT_FILE}. Replace it? [y/N] " reply
-    if [[ ! "$reply" =~ ^[Yy]$ ]]; then
-      echo "Aborted; existing vault left untouched." >&2
-      exit 1
-    fi
+# Drop secret values from the environment once they are no longer needed.
+scrub_secrets() {
+  local key
+  for key in "${SECRET_KEYS[@]}"; do
+    unset "$key"
+  done
+}
+
+# Prompt for one vault entry (silently for tokens/secrets) into the variable
+# of the same name.
+prompt_value() {
+  local key="$1" label="$2" val
+  if is_sensitive "$key"; then
+    read -r -s -p "${label}: " val
+    echo
+  else
+    read -r -p "${label}: " val
   fi
+  printf -v "$key" '%s' "$val"
+}
 
-  echo "Creating encrypted deploy vault at: $VAULT_FILE"
-  echo
+# Decrypt the vault and load every entry into same-named variables. Unknown
+# entries are ignored with a warning. Does not validate.
+load_vault() {
+  local plain line key val
+  clear_vault_vars
 
-  read -r -p "Reusable workflow ref (e.g. user/ci-templates/.github/workflows/coolify-deploy.yml@v1): " CI_WORKFLOW_REF
-  read -r -p "GitLab username (lowercase): " GITLAB_USERNAME
-  read -r -p "GITLAB_REGISTRY_USER (gh-actions-push user): " GITLAB_REGISTRY_USER
-  read -r -s -p "GITLAB_REGISTRY_TOKEN: " GITLAB_REGISTRY_TOKEN; echo
-  read -r -p "TS_OAUTH_CLIENT_ID: " TS_OAUTH_CLIENT_ID
-  read -r -s -p "TS_OAUTH_SECRET: " TS_OAUTH_SECRET; echo
-  read -r -p "VPS_TAILSCALE_IP (100.x.x.x): " VPS_TAILSCALE_IP
-  read -r -s -p "COOLIFY_TOKEN (deploy-only): " COOLIFY_TOKEN; echo
-  echo
-
-  GITLAB_USERNAME="$(printf '%s' "$GITLAB_USERNAME" | tr '[:upper:]' '[:lower:]')"
-  if ! validate_vault_vars; then
-    echo "Error: fix the problems above and re-run --init. Nothing was written." >&2
+  if ! plain="$(age -d "$VAULT_FILE")"; then
+    echo "Error: could not decrypt ${VAULT_FILE} (wrong passphrase or corrupt file)." >&2
     exit 1
   fi
 
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    if is_known_key "$key"; then
+      printf -v "$key" '%s' "$val"
+    else
+      echo "  [warn] Ignoring unknown vault entry: ${key}" >&2
+    fi
+  done <<< "$plain"
+
+  GITLAB_USERNAME="$(to_lower "$GITLAB_USERNAME")"
+}
+
+# Encrypt the currently loaded vault variables. Writes to a temp file and
+# moves it into place, so a failed or interrupted run never leaves a
+# truncated vault (or destroys the previous one).
+write_vault() {
+  local key
   mkdir -p "$VAULT_DIR"
   chmod 700 "$VAULT_DIR"
 
-  # Encrypt to a temp file, then move into place, so a failed or interrupted
-  # run never leaves a truncated vault (or destroys the previous one).
   VAULT_TMP="$(mktemp "${VAULT_DIR}/.secrets.env.age.XXXXXX")"
   (
     umask 077
-    printf '%s\n' \
-      "CI_WORKFLOW_REF=${CI_WORKFLOW_REF}" \
-      "GITLAB_USERNAME=${GITLAB_USERNAME}" \
-      "GITLAB_REGISTRY_USER=${GITLAB_REGISTRY_USER}" \
-      "GITLAB_REGISTRY_TOKEN=${GITLAB_REGISTRY_TOKEN}" \
-      "TS_OAUTH_CLIENT_ID=${TS_OAUTH_CLIENT_ID}" \
-      "TS_OAUTH_SECRET=${TS_OAUTH_SECRET}" \
-      "VPS_TAILSCALE_IP=${VPS_TAILSCALE_IP}" \
-      "COOLIFY_TOKEN=${COOLIFY_TOKEN}" \
-      | age -p -o "$VAULT_TMP"
+    for key in "${META_KEYS[@]}" "${SECRET_KEYS[@]}"; do
+      printf '%s=%s\n' "$key" "${!key}"
+    done | age -p -o "$VAULT_TMP"
   )
   chmod 600 "$VAULT_TMP"
   mv -f "$VAULT_TMP" "$VAULT_FILE"
   VAULT_TMP=""
-
-  echo "Vault saved and locked (mode 600): $VAULT_FILE"
 }
-
-DRY_RUN=false
-case "${1:-}" in
-  --init)
-    init_vault
-    exit 0
-    ;;
-  --dry-run)
-    DRY_RUN=true
-    ;;
-  --help|-h)
-    usage
-    exit 0
-    ;;
-  "")
-    ;;
-  *)
-    echo "Unknown option: $1" >&2
-    usage >&2
-    exit 1
-    ;;
-esac
-
-if [[ ! -f "$VAULT_FILE" ]]; then
-  echo "No encrypted vault found at $VAULT_FILE. Run '$0 --init' first." >&2
-  exit 1
-fi
-
-if [[ "$DRY_RUN" == "false" ]] && ! gh auth status >/dev/null 2>&1; then
-  echo "Error: GitHub CLI is not authenticated. Run 'gh auth login' first." >&2
-  exit 1
-fi
 
 parse_repo_slug() {
   local input="$1"
@@ -176,6 +194,143 @@ parse_repo_slug() {
   printf '%s' "$input"
 }
 
+# ------------------------------------------------------------------ modes ---
+
+cmd_init() {
+  local reply
+  if [[ -f "$VAULT_FILE" ]]; then
+    read -r -p "A vault already exists at ${VAULT_FILE}. Replace it? [y/N] " reply
+    if [[ ! "$reply" =~ ^[Yy]$ ]]; then
+      echo "Aborted; existing vault left untouched." >&2
+      exit 1
+    fi
+  fi
+
+  echo "Creating encrypted deploy vault at: $VAULT_FILE"
+  echo
+
+  clear_vault_vars
+  prompt_value CI_WORKFLOW_REF "Reusable workflow ref (e.g. user/ci-templates/.github/workflows/coolify-deploy.yml@v1)"
+  prompt_value GITLAB_USERNAME "GitLab username (lowercase)"
+  prompt_value GITLAB_REGISTRY_USER "GITLAB_REGISTRY_USER (gh-actions-push user)"
+  prompt_value GITLAB_REGISTRY_TOKEN "GITLAB_REGISTRY_TOKEN"
+  prompt_value TS_OAUTH_CLIENT_ID "TS_OAUTH_CLIENT_ID"
+  prompt_value TS_OAUTH_SECRET "TS_OAUTH_SECRET"
+  prompt_value VPS_TAILSCALE_IP "VPS_TAILSCALE_IP (100.x.x.x)"
+  prompt_value COOLIFY_TOKEN "COOLIFY_TOKEN (deploy-only)"
+  echo
+
+  GITLAB_USERNAME="$(to_lower "$GITLAB_USERNAME")"
+  if ! validate_vault_vars; then
+    echo "Error: fix the problems above and re-run --init. Nothing was written." >&2
+    exit 1
+  fi
+
+  write_vault
+  scrub_secrets
+  echo "Vault saved and locked (mode 600): $VAULT_FILE"
+}
+
+cmd_rotate() {
+  local key="$1"
+  if ! is_known_key "$key"; then
+    echo "Error: unknown vault entry '${key}'." >&2
+    echo "Valid entries: ${META_KEYS[*]} ${SECRET_KEYS[*]}" >&2
+    exit 1
+  fi
+  if [[ ! -f "$VAULT_FILE" ]]; then
+    echo "No encrypted vault found at $VAULT_FILE. Run '$0 --init' first." >&2
+    exit 1
+  fi
+
+  load_vault
+  prompt_value "$key" "New value for ${key}"
+  [[ "$key" == "GITLAB_USERNAME" ]] && GITLAB_USERNAME="$(to_lower "$GITLAB_USERNAME")"
+
+  if ! validate_vault_vars; then
+    echo "Error: vault would be invalid (listed above). Nothing was written." >&2
+    exit 1
+  fi
+
+  echo "Re-encrypting vault (you will be asked to set a passphrase)..."
+  write_vault
+  scrub_secrets
+  echo "Updated ${key} in ${VAULT_FILE}."
+  echo "Re-run $(basename "$0") for each repo to push the new value."
+}
+
+# --------------------------------------------------------- argument parse ---
+
+MODE="run"
+DRY_RUN=false
+USE_PR=false
+ASSUME_YES=false
+ROTATE_KEY=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --init)
+      MODE="init"
+      ;;
+    --rotate)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --rotate needs a KEY argument." >&2
+        usage >&2
+        exit 1
+      fi
+      MODE="rotate"
+      ROTATE_KEY="$2"
+      shift
+      ;;
+    --dry-run)
+      DRY_RUN=true
+      ;;
+    --pr)
+      USE_PR=true
+      ;;
+    --yes|-y)
+      ASSUME_YES=true
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+  shift
+done
+
+case "$MODE" in
+  init)
+    cmd_init
+    exit 0
+    ;;
+  rotate)
+    cmd_rotate "$ROTATE_KEY"
+    exit 0
+    ;;
+esac
+
+# ---------------------------------------------------------------- main run ---
+
+if [[ ! -f "$VAULT_FILE" ]]; then
+  echo "No encrypted vault found at $VAULT_FILE. Run '$0 --init' first." >&2
+  exit 1
+fi
+
+GH_AUTHED=false
+if gh auth status >/dev/null 2>&1; then
+  GH_AUTHED=true
+fi
+if [[ "$DRY_RUN" == "false" && "$GH_AUTHED" == "false" ]]; then
+  echo "Error: GitHub CLI is not authenticated. Run 'gh auth login' first." >&2
+  exit 1
+fi
+
 read -r -p "GitHub repo URL (SSH, HTTPS, or owner/repo): " RAW_REPO
 REPO_SLUG="$(parse_repo_slug "$RAW_REPO")"
 
@@ -184,17 +339,20 @@ if [[ ! "$REPO_SLUG" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
   exit 1
 fi
 
-REPO_NAME_LOWER="$(printf '%s' "${REPO_SLUG##*/}" | tr '[:upper:]' '[:lower:]')"
+REPO_NAME_LOWER="$(to_lower "${REPO_SLUG##*/}")"
 
 read -r -p "Coolify App UUID: " COOLIFY_UUID
-if [[ -z "$COOLIFY_UUID" ]]; then
-  echo "Error: Coolify App UUID cannot be empty." >&2
+if [[ ! "$COOLIFY_UUID" =~ ^[A-Za-z0-9_-]{8,64}$ ]]; then
+  echo "Error: Coolify App UUID must be 8-64 characters of letters, digits, '-' or '_'." >&2
   exit 1
 fi
 
 read -r -p "GitLab container image sub-name [${REPO_NAME_LOWER}]: " IMAGE_SUBNAME
-IMAGE_SUBNAME="${IMAGE_SUBNAME:-$REPO_NAME_LOWER}"
-IMAGE_SUBNAME="$(printf '%s' "$IMAGE_SUBNAME" | tr '[:upper:]' '[:lower:]')"
+IMAGE_SUBNAME="$(to_lower "${IMAGE_SUBNAME:-$REPO_NAME_LOWER}")"
+if [[ ! "$IMAGE_SUBNAME" =~ ^[a-z0-9][a-z0-9_./-]*$ ]]; then
+  echo "Error: image sub-name '${IMAGE_SUBNAME}' is not a valid container image name." >&2
+  exit 1
+fi
 
 echo
 if [[ "$DRY_RUN" == "true" ]]; then
@@ -203,50 +361,12 @@ else
   echo "Unlocking vault to push secrets to ${REPO_SLUG}..."
 fi
 
-for key in "${META_KEYS[@]}" "${SECRET_KEYS[@]}"; do
-  printf -v "$key" '%s' ""
-done
-
 # Decrypt fully and validate BEFORE touching the target repo, so a bad vault
 # can never leave the repo with a half-updated set of secrets.
-if ! VAULT_PLAIN="$(age -d "$VAULT_FILE")"; then
-  echo "Error: could not decrypt ${VAULT_FILE} (wrong passphrase or corrupt file)." >&2
-  exit 1
-fi
-
-while IFS= read -r line; do
-  line="${line%$'\r'}"
-  [[ "$line" == *=* ]] || continue
-  key="${line%%=*}"
-  val="${line#*=}"
-  if is_known_key "$key"; then
-    printf -v "$key" '%s' "$val"
-  else
-    echo "  [warn] Ignoring unknown vault entry: ${key}" >&2
-  fi
-done <<< "$VAULT_PLAIN"
-unset VAULT_PLAIN
-
-GITLAB_USERNAME="$(printf '%s' "$GITLAB_USERNAME" | tr '[:upper:]' '[:lower:]')"
+load_vault
 if ! validate_vault_vars; then
   echo "Error: vault has missing or invalid entries (listed above). Re-run with --init." >&2
   exit 1
-fi
-
-for key in "${SECRET_KEYS[@]}"; do
-  if [[ "$DRY_RUN" == "true" ]]; then
-    echo "  [dry-run] Would set secret: $key"
-  else
-    printf '%s' "${!key}" | gh secret set "$key" --repo "$REPO_SLUG"
-    echo "  [ok] Secret set: $key"
-  fi
-done
-
-if [[ "$DRY_RUN" == "true" ]]; then
-  echo "  [dry-run] Would set secret: COOLIFY_APP_UUID"
-else
-  printf '%s' "$COOLIFY_UUID" | gh secret set "COOLIFY_APP_UUID" --repo "$REPO_SLUG"
-  echo "  [ok] Secret set: COOLIFY_APP_UUID"
 fi
 
 IMAGE_NAME="registry.gitlab.com/${GITLAB_USERNAME}/containers/${IMAGE_SUBNAME}"
@@ -288,38 +408,163 @@ EOF
 WORKFLOW_YAML="${WORKFLOW_YAML//__CI_WORKFLOW_REF__/${CI_WORKFLOW_REF}}"
 WORKFLOW_YAML="${WORKFLOW_YAML//__IMAGE_NAME__/${IMAGE_NAME}}"
 
+# Inspect the target repo's current deploy.yml (before changing anything), so
+# replacing it is a visible, confirmed decision rather than a silent overwrite.
+#   WORKFLOW_ACTION: create | replace | skip (already identical)
+WORKFLOW_ACTION="create"
+EXISTING_NOTE=""
+DEFAULT_BRANCH=""
+EXISTING_SHA=""
+EXISTING_CONTENT=""
+
+if [[ "$GH_AUTHED" == "true" ]]; then
+  if ! DEFAULT_BRANCH="$(gh api "repos/${REPO_SLUG}" --jq '.default_branch' 2>&1)"; then
+    if [[ "$DRY_RUN" == "true" ]]; then
+      EXISTING_NOTE="could not read repo ${REPO_SLUG}: ${DEFAULT_BRANCH}"
+      DEFAULT_BRANCH=""
+    else
+      echo "Error: could not read repo ${REPO_SLUG}: ${DEFAULT_BRANCH}" >&2
+      exit 1
+    fi
+  fi
+else
+  EXISTING_NOTE="GitHub CLI not authenticated; skipped checking for an existing ${WORKFLOW_PATH}"
+fi
+
+if [[ -n "$DEFAULT_BRANCH" ]]; then
+  if lookup="$(gh api "repos/${REPO_SLUG}/contents/${WORKFLOW_PATH}?ref=${DEFAULT_BRANCH}" \
+      --jq '.sha + " " + (.content | gsub("\n"; ""))' 2>&1)"; then
+    read -r EXISTING_SHA existing_b64 <<< "$lookup"
+    EXISTING_CONTENT="$(printf '%s' "$existing_b64" | base64 -d)"
+    if [[ "$EXISTING_CONTENT" == "$WORKFLOW_YAML" ]]; then
+      WORKFLOW_ACTION="skip"
+      EXISTING_NOTE="${WORKFLOW_PATH} already exists on ${DEFAULT_BRANCH} and is identical"
+    else
+      WORKFLOW_ACTION="replace"
+      EXISTING_NOTE="${WORKFLOW_PATH} already exists on ${DEFAULT_BRANCH} and DIFFERS"
+    fi
+  elif [[ "$lookup" == *"404"* ]]; then
+    EXISTING_NOTE="${WORKFLOW_PATH} does not exist on ${DEFAULT_BRANCH}; it will be created"
+  elif [[ "$DRY_RUN" == "true" ]]; then
+    EXISTING_NOTE="could not check for an existing ${WORKFLOW_PATH}: ${lookup}"
+  else
+    echo "Error: could not check for an existing ${WORKFLOW_PATH}: ${lookup}" >&2
+    exit 1
+  fi
+fi
+
+echo
+echo "Workflow: ${EXISTING_NOTE}"
+if [[ "$WORKFLOW_ACTION" == "replace" ]]; then
+  diff -u --label "existing (${DEFAULT_BRANCH})" --label "generated" \
+    <(printf '%s\n' "$EXISTING_CONTENT") <(printf '%s\n' "$WORKFLOW_YAML") || true
+  echo
+fi
+
+if [[ "$DRY_RUN" == "false" && "$WORKFLOW_ACTION" == "replace" \
+      && "$USE_PR" == "false" && "$ASSUME_YES" == "false" ]]; then
+  read -r -p "Replace ${WORKFLOW_PATH} on ${REPO_SLUG}@${DEFAULT_BRANCH}? [y/N] " reply
+  if [[ ! "$reply" =~ ^[Yy]$ ]]; then
+    echo "Aborted before changing anything." >&2
+    exit 1
+  fi
+fi
+
+echo
+for key in "${SECRET_KEYS[@]}"; do
+  if [[ "$DRY_RUN" == "true" ]]; then
+    echo "  [dry-run] Would set secret: $key"
+  else
+    printf '%s' "${!key}" | gh secret set "$key" --repo "$REPO_SLUG"
+    echo "  [ok] Secret set: $key"
+  fi
+done
+scrub_secrets
+
+if [[ "$DRY_RUN" == "true" ]]; then
+  echo "  [dry-run] Would set secret: COOLIFY_APP_UUID"
+else
+  printf '%s' "$COOLIFY_UUID" | gh secret set "COOLIFY_APP_UUID" --repo "$REPO_SLUG"
+  echo "  [ok] Secret set: COOLIFY_APP_UUID"
+fi
+
 if [[ "$DRY_RUN" == "true" ]]; then
   echo
-  echo "--- [DRY RUN] Generated .github/workflows/deploy.yml ---"
+  if [[ "$WORKFLOW_ACTION" == "skip" ]]; then
+    echo "  [dry-run] Would leave ${WORKFLOW_PATH} unchanged"
+  elif [[ "$USE_PR" == "true" ]]; then
+    echo "  [dry-run] Would push ${WORKFLOW_PATH} to branch ${PR_BRANCH} and open a pull request"
+  else
+    echo "  [dry-run] Would commit ${WORKFLOW_PATH} directly to the default branch"
+  fi
+  echo
+  echo "--- [DRY RUN] Generated ${WORKFLOW_PATH} ---"
   printf '%s\n' "$WORKFLOW_YAML"
   echo "--- End Preview ---"
   exit 0
 fi
 
-WORKFLOW_B64="$(printf '%s\n' "$WORKFLOW_YAML" | base64 | tr -d '\n')"
+PR_URL=""
+if [[ "$WORKFLOW_ACTION" != "skip" ]]; then
+  TARGET_BRANCH="$DEFAULT_BRANCH"
+  FILE_SHA="$EXISTING_SHA"
 
-DEFAULT_BRANCH="$(gh api "repos/${REPO_SLUG}" --jq '.default_branch')"
-EXISTING_SHA="$(gh api "repos/${REPO_SLUG}/contents/.github/workflows/deploy.yml?ref=${DEFAULT_BRANCH}" --jq '.sha' 2>/dev/null || true)"
+  if [[ "$USE_PR" == "true" ]]; then
+    TARGET_BRANCH="$PR_BRANCH"
+    BASE_SHA="$(gh api "repos/${REPO_SLUG}/git/ref/heads/${DEFAULT_BRANCH}" --jq '.object.sha')"
+    if ! gh api --method POST "repos/${REPO_SLUG}/git/refs" \
+        -f "ref=refs/heads/${PR_BRANCH}" -f "sha=${BASE_SHA}" --silent 2>/dev/null; then
+      echo "  Branch ${PR_BRANCH} already exists; updating it."
+      FILE_SHA="$(gh api "repos/${REPO_SLUG}/contents/${WORKFLOW_PATH}?ref=${PR_BRANCH}" \
+        --jq '.sha' 2>/dev/null || true)"
+    fi
+  fi
 
-API_ARGS=(
-  --method PUT
-  "repos/${REPO_SLUG}/contents/.github/workflows/deploy.yml"
-  -f "message=ci: wire up reusable Coolify deploy workflow"
-  -f "content=${WORKFLOW_B64}"
-  -f "branch=${DEFAULT_BRANCH}"
-)
+  WORKFLOW_B64="$(printf '%s\n' "$WORKFLOW_YAML" | base64 | tr -d '\n')"
+  API_ARGS=(
+    --method PUT
+    "repos/${REPO_SLUG}/contents/${WORKFLOW_PATH}"
+    -f "message=ci: wire up reusable Coolify deploy workflow"
+    -f "content=${WORKFLOW_B64}"
+    -f "branch=${TARGET_BRANCH}"
+  )
+  if [[ -n "$FILE_SHA" ]]; then
+    API_ARGS+=(-f "sha=${FILE_SHA}")
+  fi
 
-if [[ -n "$EXISTING_SHA" ]]; then
-  API_ARGS+=(-f "sha=${EXISTING_SHA}")
+  echo
+  echo "Pushing ${WORKFLOW_PATH} to ${REPO_SLUG} (${TARGET_BRANCH})..."
+  if ! gh api "${API_ARGS[@]}" --silent; then
+    echo "Error: could not write ${WORKFLOW_PATH}. If ${DEFAULT_BRANCH} is protected, re-run with --pr." >&2
+    exit 1
+  fi
+
+  if [[ "$USE_PR" == "true" ]]; then
+    if PR_URL="$(gh pr create --repo "$REPO_SLUG" --base "$DEFAULT_BRANCH" --head "$PR_BRANCH" \
+        --title "ci: wire up reusable Coolify deploy workflow" \
+        --body "Adds ${WORKFLOW_PATH}, which calls ${CI_WORKFLOW_REF}." 2>&1)"; then
+      :
+    else
+      echo "  [warn] Could not open the pull request (it may already exist): ${PR_URL}" >&2
+      PR_URL=""
+    fi
+  fi
 fi
 
 echo
-echo "Pushing .github/workflows/deploy.yml to ${REPO_SLUG} (${DEFAULT_BRANCH})..."
-gh api "${API_ARGS[@]}" --silent
-
-echo
-echo "Done! All $(( ${#SECRET_KEYS[@]} + 1 )) secrets and the caller workflow are live."
+case "${WORKFLOW_ACTION}:${USE_PR}" in
+  skip:*)
+    echo "Done! Secrets are set; ${WORKFLOW_PATH} was already up to date."
+    ;;
+  *:true)
+    echo "Done! Secrets are set; the caller workflow is proposed in a pull request."
+    if [[ -n "$PR_URL" ]]; then echo "  PR:       ${PR_URL}"; fi
+    ;;
+  *)
+    echo "Done! All $(( ${#SECRET_KEYS[@]} + 1 )) secrets and the caller workflow are live."
+    echo "  Note:     Run 'git pull' locally to sync ${WORKFLOW_PATH}."
+    ;;
+esac
 echo "  Repo:     https://github.com/${REPO_SLUG}"
 echo "  Workflow: ${CI_WORKFLOW_REF}"
 echo "  Image:    ${IMAGE_NAME}"
-echo "  Note:     Run 'git pull' locally to sync .github/workflows/deploy.yml."
