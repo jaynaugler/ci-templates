@@ -63,22 +63,25 @@ Your tailnet ACLs must allow `tag:ci` to reach the Coolify host on port 8000.
 
 ## Bootstrapping a repo
 
-`scripts/bootstrap-deploy.sh` keeps the shared credentials in a local [age](https://github.com/FiloSottile/age)-encrypted vault (`~/.config/vps-deploy/secrets.env.age`, never inside a repo) and pushes them to any repo with the [GitHub CLI](https://cli.github.com). Requires `gh` (authenticated), `age`, `base64`, `tr`, `diff` and `mktemp`.
+`scripts/bootstrap-deploy.sh` keeps the shared credentials in a local [age](https://github.com/FiloSottile/age)-encrypted vault (`~/.config/vps-deploy/secrets.env.age`, never inside a repo) and pushes them to any repo with the [GitHub CLI](https://cli.github.com). Requires `gh` (authenticated), `age`, `base64`, `tr`, `diff` and `mktemp`, plus **Bash 5.1 or newer**. The script decrypts the vault in memory and refuses to run on older Bash, which can back here-strings with a temp file on disk. macOS ships Bash 3.2, so install a current one (`brew install bash`) and make sure it comes first on your `PATH`.
 
 ```bash
 scripts/bootstrap-deploy.sh --init                   # create / replace the encrypted vault
 scripts/bootstrap-deploy.sh --dry-run                # preview secrets, existing-file diff, generated workflow
 scripts/bootstrap-deploy.sh                          # set secrets + commit .github/workflows/deploy.yml
 scripts/bootstrap-deploy.sh --pr                     # propose deploy.yml in a pull request instead
+scripts/bootstrap-deploy.sh --secrets-only           # push secrets only; never touch the workflow
 scripts/bootstrap-deploy.sh --rotate COOLIFY_TOKEN   # change one vault entry
 ```
+
+To rotate a credential, run `--rotate KEY` once, then `--secrets-only` for each repo. `--secrets-only` is also the right mode for repos whose `deploy.yml` you've customized, since it never reads or replaces the workflow.
 
 Behaviour worth knowing:
 
 - The vault is fully decrypted and validated **before** anything is sent to GitHub, so a bad vault never leaves a repo half-configured.
 - If `deploy.yml` already exists, you see a diff and are asked before it is replaced (`--yes` skips the prompt; `--pr` never needs one).
 - The generated workflow uses the repo's real default branch for its triggers and only deploys from that branch.
-- Use `--pr` when the default branch is protected.
+- Use `--pr` when the default branch is protected. If the `ci/wire-coolify-deploy` branch is left over from an earlier run, it is reset to the current default-branch tip, so the new PR never carries stale history.
 
 ## Development
 

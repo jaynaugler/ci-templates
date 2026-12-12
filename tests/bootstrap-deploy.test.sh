@@ -49,10 +49,12 @@ case "$*" in
     [[ -n "${POST_EXISTS:-}" ]] && { echo "gh: Reference already exists (HTTP 422)" >&2; exit 1; }
     [[ -n "${POST_FORBIDDEN:-}" ]] && { echo "gh: Forbidden (HTTP 403)" >&2; exit 1; }
     exit 0 ;;
+  *"--method PATCH"*)
+    echo "$*" >> "$T/patch.log"
+    [[ -n "${PATCH_FAIL:-}" ]] && { echo "gh: Validation Failed (HTTP 422)" >&2; exit 1; }
+    exit 0 ;;
   *"--method PUT"*)
     echo "$*" >> "$T/put.log"; exit 0 ;;
-  *"contents/.github/workflows/deploy.yml?ref=ci/"*)
-    echo branchsha ;;
   *"contents/.github/workflows/deploy.yml?ref="*)
     case "${FILE_MODE:-absent}" in
       absent) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
@@ -89,7 +91,7 @@ RC=0
 
 # run ARGS...  (stdin answers come from $INPUT; stdout+stderr land in $OUT)
 run() {
-  : > "$GH_LOG"; : > "$T/put.log"
+  : > "$GH_LOG"; : > "$T/put.log"; : > "$T/patch.log"
   OUT="$(printf '%b' "$INPUT" | bash "$SCRIPT" "$@" 2>&1)"
   RC=$?
 }
@@ -108,6 +110,10 @@ out_has()     { [[ "$OUT" == *"$1"* ]]; }
 out_lacks()   { [[ "$OUT" != *"$1"* ]]; }
 secret_sets() { [[ "$(count_log 'secret set')" -eq "$1" ]]; }
 puts()        { [[ "$(count_log 'method PUT')" -eq "$1" ]]; }
+patches()     { [[ "$(count_log 'method PATCH')" -eq "$1" ]]; }
+no_branch_lookup() { [[ "$(count_log 'api repos/me/app --jq')" -eq 0 ]]; }
+gh_log_empty() { [[ ! -s "$GH_LOG" ]]; }
+content_lookups() { [[ "$(count_log 'contents/')" -eq "$1" ]]; }
 vault_mode_600() { [[ "$(stat -c %a "$VAULT")" == 600 ]]; }   # GNU stat (Linux/CI)
 vault_dir_clean() { [[ "$(find "$T/cfg/vps-deploy" -type f | wc -l)" -eq 1 ]]; }
 
@@ -176,7 +182,13 @@ FILE_MODE=differs run --pr
 check "--pr: no confirmation prompt, PR opened"              "$(rc_is 0 && out_has 'pull/1'; echo $?)"
 check "--pr: branch created + file PUT"                      "$(puts 1 && [[ "$(count_log 'method POST')" -eq 1 ]]; echo $?)"
 POST_EXISTS=1 FILE_MODE=differs run --pr
-check "--pr: existing branch is reused"                      "$(rc_is 0 && out_has 'already exists; updating it'; echo $?)"
+check "--pr: stale branch is reset, not reused"              "$(rc_is 0 && out_has 'already existed; reset it to main@basesha'; echo $?)"
+check "--pr: reset is a forced PATCH to the default tip"     "$(patches 1 && grep -q 'git/refs/heads/ci/wire-coolify-deploy' "$T/patch.log" && grep -q 'sha=basesha' "$T/patch.log" && grep -q 'force=true' "$T/patch.log"; echo $?)"
+check "--pr: file is written once, using default-branch sha" "$(puts 1 && grep -q 'sha=sha123' "$T/put.log"; echo $?)"
+POST_EXISTS=1 PATCH_FAIL=1 FILE_MODE=differs run --pr
+check "--pr: failed reset aborts with the real error"        "$(rc_is 1 && out_has 'could not reset existing branch' && out_has 'HTTP 422' && puts 0; echo $?)"
+FILE_MODE=differs run --pr
+check "--pr: fresh branch needs no reset"                    "$(rc_is 0 && patches 0; echo $?)"
 POST_FORBIDDEN=1 FILE_MODE=differs run --pr
 check "--pr: real branch error is surfaced, not masked"      "$(rc_is 1 && out_has 'Forbidden' && out_lacks 'already exists; updating it'; echo $?)"
 check "--pr: failed branch creation writes no file"          "$(puts 0; echo $?)"
@@ -193,6 +205,45 @@ GH_UNAUTH=1 run --dry-run
 check "dry-run works unauthenticated"                        "$(rc_is 0 && out_has 'not authenticated'; echo $?)"
 GH_UNAUTH=1 run
 check "real run requires gh auth"                            "$(rc_is 1 && secret_sets 0; echo $?)"
+
+echo "--secrets-only"
+INPUT='me/app\nabcdefgh12\n' FILE_MODE=differs run --secrets-only
+check "secrets-only: sets all 7 secrets"                     "$(rc_is 0 && secret_sets 7; echo $?)"
+check "secrets-only: customized workflow is never touched"   "$(puts 0 && [[ "$(count_log 'method POST')" -eq 0 ]] && patches 0; echo $?)"
+check "secrets-only: no workflow lookup or replace prompt"   "$(content_lookups 0 && out_lacks 'Replace' && out_lacks 'DIFFERS'; echo $?)"
+check "secrets-only: no default-branch lookup"               "$(no_branch_lookup; echo $?)"
+check "secrets-only: says the workflow was left untouched"   "$(out_has 'was left untouched'; echo $?)"
+INPUT='me/app\n\n' run --secrets-only
+check "secrets-only: blank UUID keeps the existing secret"   "$(rc_is 0 && secret_sets 6 && out_has 'COOLIFY_APP_UUID left as-is'; echo $?)"
+INPUT='me/app\nshort\n' run --secrets-only
+check "secrets-only: a non-blank bad UUID is still rejected" "$(rc_is 1 && out_has 'Coolify App UUID must be' && secret_sets 0; echo $?)"
+INPUT='me/app\nabcdefgh12\n' run --secrets-only --dry-run
+check "secrets-only --dry-run: lists secrets, mutates nothing" "$(rc_is 0 && secret_sets 0 && out_has 'Would set secret: COOLIFY_TOKEN'; echo $?)"
+GH_UNAUTH=1 INPUT='me/app\nabcdefgh12\n' run --secrets-only --dry-run
+check "secrets-only --dry-run works unauthenticated"         "$(rc_is 0; echo $?)"
+write_good_fixture; sed -i '/COOLIFY_TOKEN/d' "$FIXTURE"
+INPUT='me/app\nabcdefgh12\n' run --secrets-only
+check "secrets-only: bad vault pushes nothing"               "$(rc_is 1 && secret_sets 0; echo $?)"
+write_good_fixture
+run --secrets-only --pr;   check "secrets-only with --pr rejected"        "$(rc_is 1 && out_has 'never touches the workflow'; echo $?)"
+run --secrets-only --yes;  check "secrets-only with --yes rejected"       "$(rc_is 1 && out_has 'never touches the workflow'; echo $?)"
+run --init --secrets-only; check "secrets-only with --init rejected"      "$(rc_is 1 && out_has 'only apply when pushing'; echo $?)"
+INPUT='newtok==\n' run --rotate COOLIFY_TOKEN
+check "rotate: points at --secrets-only"                     "$(out_has "--secrets-only' for each repo"; echo $?)"
+INPUT='me/app\nabcdefgh12\n\nn\n' FILE_MODE=differs run
+check "declined replace hints at --secrets-only"             "$(rc_is 1 && out_has 're-run with --secrets-only'; echo $?)"
+INPUT='me/app\nabcdefgh12\n\n'
+
+echo "Bash version guard"
+BOOTSTRAP_MIN_BASH=99.0 run
+check "too-old Bash: refuses to run"                         "$(rc_is 1 && out_has 'needs Bash 99.0+' && out_has 'brew install bash'; echo $?)"
+check "too-old Bash: nothing decrypted, no gh calls"         "$(gh_log_empty; echo $?)"
+BOOTSTRAP_MIN_BASH=99.0 run --init
+check "too-old Bash: also guards --init/--rotate paths"      "$(rc_is 1 && out_has 'needs Bash 99.0+'; echo $?)"
+BOOTSTRAP_MIN_BASH=99.0 run --help
+check "too-old Bash: --help still works"                     "$(rc_is 0 && out_has 'Usage:'; echo $?)"
+BOOTSTRAP_MIN_BASH=nonsense run --help
+check "malformed override falls back to 5.1 (and --help ok)" "$(rc_is 0; echo $?)"
 
 echo "--init / --rotate"
 INPUT='n\n' run --init

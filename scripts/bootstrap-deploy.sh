@@ -45,6 +45,9 @@ Options:
                  (${VAULT_FILE})
   --rotate KEY   Update a single vault entry without re-entering the rest.
                  KEY is one of: ${META_KEYS[*]} ${SECRET_KEYS[*]}
+  --secrets-only Push the vault's secrets and leave ${WORKFLOW_PATH}
+                 completely alone (use after --rotate, or when the repo's
+                 workflow is customized)
   --dry-run      Show what would change (secrets, existing-file diff,
                  generated workflow) without modifying GitHub
   --pr           Propose ${WORKFLOW_PATH} via a pull request
@@ -74,6 +77,28 @@ is_sensitive() {
 }
 
 to_lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+# Decrypted secrets must never be written to disk. load_vault feeds the
+# decrypted vault to a here-string; Bash < 5.1 (e.g. macOS's stock 3.2) backs
+# here-strings with a temp file, whereas 5.1+ uses an in-memory pipe for small
+# ones. Refuse to run on older Bash rather than risk it.
+# BOOTSTRAP_MIN_BASH (e.g. "99.0") overrides the minimum; the tests use it to
+# exercise the failure path, since BASH_VERSINFO is read-only.
+require_modern_bash() {
+  local min="${BOOTSTRAP_MIN_BASH:-5.1}" major minor
+  [[ "$min" =~ ^[0-9]+\.[0-9]+$ ]] || min="5.1"
+  major="${min%%.*}"
+  minor="${min#*.}"
+  if (( BASH_VERSINFO[0] > major || (BASH_VERSINFO[0] == major && BASH_VERSINFO[1] >= minor) )); then
+    return 0
+  fi
+  echo "Error: this script needs Bash ${min}+ (found ${BASH_VERSION})." >&2
+  echo "  It decrypts your credentials vault in memory, and older Bash versions" >&2
+  echo "  can spill that to a temporary file on disk." >&2
+  echo "  macOS ships Bash 3.2: install a newer one ('brew install bash') and make" >&2
+  echo "  sure it comes first on your PATH, then re-run." >&2
+  exit 1
+}
 
 no_input_error() {
   echo "Error: no input available (this script needs an interactive terminal or piped answers)." >&2
@@ -195,12 +220,16 @@ load_vault() {
     fi
   done <<< "$plain"
 
+  plain=""
   GITLAB_USERNAME="$(to_lower "$GITLAB_USERNAME")"
 }
 
 # Encrypt the currently loaded vault variables. Writes to a temp file and
 # moves it into place, so a failed or interrupted run never leaves a
-# truncated vault (or destroys the previous one).
+# truncated vault (or destroys the previous one). Only ciphertext ever reaches
+# that temp file: the plaintext goes through a pipe straight into `age`.
+# (Secrets are likewise never exported, never put in argv, and reach
+# `gh secret set` via stdin.)
 write_vault() {
   local key
   mkdir -p "$VAULT_DIR"
@@ -216,6 +245,30 @@ write_vault() {
   chmod 600 "$VAULT_TMP"
   mv -f "$VAULT_TMP" "$VAULT_FILE"
   VAULT_TMP=""
+}
+
+# Push the vault's secrets (and COOLIFY_APP_UUID, unless it was left blank) to
+# REPO_SLUG, or just list them under --dry-run. Secrets reach `gh` via stdin.
+push_all_secrets() {
+  local key
+  for key in "${SECRET_KEYS[@]}"; do
+    if [[ "$DRY_RUN" == "true" ]]; then
+      echo "  [dry-run] Would set secret: $key"
+    else
+      printf '%s' "${!key}" | gh secret set "$key" --repo "$REPO_SLUG"
+      echo "  [ok] Secret set: $key"
+    fi
+  done
+  scrub_secrets
+
+  if [[ -z "$COOLIFY_UUID" ]]; then
+    echo "  [skip] COOLIFY_APP_UUID left as-is"
+  elif [[ "$DRY_RUN" == "true" ]]; then
+    echo "  [dry-run] Would set secret: COOLIFY_APP_UUID"
+  else
+    printf '%s' "$COOLIFY_UUID" | gh secret set "COOLIFY_APP_UUID" --repo "$REPO_SLUG"
+    echo "  [ok] Secret set: COOLIFY_APP_UUID"
+  fi
 }
 
 parse_repo_slug() {
@@ -294,7 +347,8 @@ cmd_rotate() {
   write_vault
   scrub_secrets
   echo "Updated ${key} in ${VAULT_FILE}."
-  echo "Re-run $(basename "$0") for each repo to push the new value."
+  echo "Run '$(basename "$0") --secrets-only' for each repo to push the new value"
+  echo "(it leaves each repo's workflow untouched)."
 }
 
 # --------------------------------------------------------- argument parse ---
@@ -303,6 +357,7 @@ MODE="run"
 DRY_RUN=false
 USE_PR=false
 ASSUME_YES=false
+SECRETS_ONLY=false
 ROTATE_KEY=""
 
 while [[ $# -gt 0 ]]; do
@@ -337,6 +392,9 @@ while [[ $# -gt 0 ]]; do
     --yes|-y)
       ASSUME_YES=true
       ;;
+    --secrets-only)
+      SECRETS_ONLY=true
+      ;;
     --help|-h)
       usage
       exit 0
@@ -350,10 +408,18 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
-if [[ "$MODE" != "run" && ( "$DRY_RUN" == "true" || "$USE_PR" == "true" || "$ASSUME_YES" == "true" ) ]]; then
-  echo "Error: --dry-run, --pr and --yes only apply when pushing to a repo, not with --${MODE}." >&2
+if [[ "$MODE" != "run" && ( "$DRY_RUN" == "true" || "$USE_PR" == "true" \
+      || "$ASSUME_YES" == "true" || "$SECRETS_ONLY" == "true" ) ]]; then
+  echo "Error: --dry-run, --pr, --yes and --secrets-only only apply when pushing to a repo, not with --${MODE}." >&2
   exit 1
 fi
+
+if [[ "$SECRETS_ONLY" == "true" && ( "$USE_PR" == "true" || "$ASSUME_YES" == "true" ) ]]; then
+  echo "Error: --secrets-only never touches the workflow, so --pr and --yes don't apply." >&2
+  exit 1
+fi
+
+require_modern_bash
 
 case "$MODE" in
   init)
@@ -393,18 +459,27 @@ fi
 
 REPO_NAME_LOWER="$(to_lower "${REPO_SLUG##*/}")"
 
-ask COOLIFY_UUID "Coolify App UUID: "
-if [[ ! "$COOLIFY_UUID" =~ ^[A-Za-z0-9_-]{8,64}$ ]]; then
+if [[ "$SECRETS_ONLY" == "true" ]]; then
+  ask COOLIFY_UUID "Coolify App UUID (blank to keep the repo's existing value): "
+else
+  ask COOLIFY_UUID "Coolify App UUID: "
+fi
+if [[ -z "$COOLIFY_UUID" && "$SECRETS_ONLY" == "true" ]]; then
+  :  # rotation rarely changes the app UUID; leave the existing secret alone
+elif [[ ! "$COOLIFY_UUID" =~ ^[A-Za-z0-9_-]{8,64}$ ]]; then
   echo "Error: Coolify App UUID must be 8-64 characters of letters, digits, '-' or '_'." >&2
   exit 1
 fi
 
-ask IMAGE_SUBNAME "GitLab container image sub-name [${REPO_NAME_LOWER}]: "
-IMAGE_SUBNAME="$(to_lower "${IMAGE_SUBNAME:-$REPO_NAME_LOWER}")"
-re_image_component='[a-z0-9]+([._-][a-z0-9]+)*'
-if [[ ! "$IMAGE_SUBNAME" =~ ^${re_image_component}(/${re_image_component})*$ ]]; then
-  echo "Error: image sub-name '${IMAGE_SUBNAME}' is not a valid container image name." >&2
-  exit 1
+IMAGE_SUBNAME=""
+if [[ "$SECRETS_ONLY" == "false" ]]; then
+  ask IMAGE_SUBNAME "GitLab container image sub-name [${REPO_NAME_LOWER}]: "
+  IMAGE_SUBNAME="$(to_lower "${IMAGE_SUBNAME:-$REPO_NAME_LOWER}")"
+  re_image_component='[a-z0-9]+([._-][a-z0-9]+)*'
+  if [[ ! "$IMAGE_SUBNAME" =~ ^${re_image_component}(/${re_image_component})*$ ]]; then
+    echo "Error: image sub-name '${IMAGE_SUBNAME}' is not a valid container image name." >&2
+    exit 1
+  fi
 fi
 
 echo
@@ -420,6 +495,20 @@ load_vault
 if ! validate_vault_vars; then
   echo "Error: vault has missing or invalid entries (listed above). Re-run with --init." >&2
   exit 1
+fi
+
+# --secrets-only: push the secrets and stop. The repo's workflow is never read,
+# diffed, prompted about or written, so a customized deploy.yml is safe.
+if [[ "$SECRETS_ONLY" == "true" ]]; then
+  echo
+  push_all_secrets
+  echo
+  if [[ "$DRY_RUN" == "true" ]]; then
+    echo "[DRY RUN] Nothing was changed; the workflow would be left untouched."
+  else
+    echo "Done! Secrets updated on ${REPO_SLUG}; ${WORKFLOW_PATH} was left untouched."
+  fi
+  exit 0
 fi
 
 IMAGE_NAME="registry.gitlab.com/${GITLAB_USERNAME}/containers/${IMAGE_SUBNAME}"
@@ -526,6 +615,7 @@ if [[ "$DRY_RUN" == "false" && "$WORKFLOW_ACTION" == "replace" \
   ask reply "Replace ${WORKFLOW_PATH} on ${REPO_SLUG}@${DEFAULT_BRANCH}? [y/N] "
   if [[ ! "$reply" =~ ^[Yy]$ ]]; then
     echo "Aborted before changing anything." >&2
+    echo "  To update only the secrets and keep this workflow, re-run with --secrets-only." >&2
     exit 1
   fi
 fi
@@ -542,22 +632,7 @@ if [[ "$DRY_RUN" == "false" && "$USE_PR" == "true" && "$WORKFLOW_ACTION" != "ski
 fi
 
 echo
-for key in "${SECRET_KEYS[@]}"; do
-  if [[ "$DRY_RUN" == "true" ]]; then
-    echo "  [dry-run] Would set secret: $key"
-  else
-    printf '%s' "${!key}" | gh secret set "$key" --repo "$REPO_SLUG"
-    echo "  [ok] Secret set: $key"
-  fi
-done
-scrub_secrets
-
-if [[ "$DRY_RUN" == "true" ]]; then
-  echo "  [dry-run] Would set secret: COOLIFY_APP_UUID"
-else
-  printf '%s' "$COOLIFY_UUID" | gh secret set "COOLIFY_APP_UUID" --repo "$REPO_SLUG"
-  echo "  [ok] Secret set: COOLIFY_APP_UUID"
-fi
+push_all_secrets
 
 if [[ "$DRY_RUN" == "true" ]]; then
   echo
@@ -586,11 +661,18 @@ if [[ "$WORKFLOW_ACTION" != "skip" ]]; then
         -f "ref=refs/heads/${PR_BRANCH}" -f "sha=${BASE_SHA}" --silent; then
       :
     elif [[ "$GH_ERR" == *"Reference already exists"* ]]; then
-      echo "  Branch ${PR_BRANCH} already exists; updating it."
-      FILE_SHA=""
-      if gh_call gh api "repos/${REPO_SLUG}/contents/${WORKFLOW_PATH}?ref=${PR_BRANCH}" --jq '.sha'; then
-        FILE_SHA="$GH_OUT"
+      # A leftover branch (e.g. from an already-merged PR) must not be built
+      # on: reset it to the current default-branch tip so the new PR carries
+      # no stale history and can't conflict. This branch is owned by this
+      # script, so discarding its old commits is intended. FILE_SHA stays the
+      # default branch's file sha, since the branch now equals the default.
+      if ! gh_call gh api --method PATCH "repos/${REPO_SLUG}/git/refs/heads/${PR_BRANCH}" \
+          -f "sha=${BASE_SHA}" -F force=true --silent; then
+        echo "Error: could not reset existing branch ${PR_BRANCH}: ${GH_ERR}" >&2
+        echo "  Secrets were already set; re-running is safe." >&2
+        exit 1
       fi
+      echo "  Branch ${PR_BRANCH} already existed; reset it to ${DEFAULT_BRANCH}@${BASE_SHA:0:7}."
     else
       echo "Error: could not create branch ${PR_BRANCH}: ${GH_ERR}" >&2
       echo "  Secrets were already set; re-running is safe." >&2
