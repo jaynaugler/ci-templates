@@ -1,0 +1,8 @@
+# Defense in depth: credentials live in an age-encrypted vault outside this
+# repo (~/.config/vps-deploy), but never let a stray copy get committed.
+.env
+.env.*
+*.env
+*.age
+*.key
+*.pem

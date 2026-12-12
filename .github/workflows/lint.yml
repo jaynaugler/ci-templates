@@ -1,0 +1,47 @@
+name: Lint and test
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  shell:
+    name: ShellCheck and bootstrap tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: ShellCheck (preinstalled on the runner)
+        run: shellcheck scripts/*.sh tests/*.sh
+
+      - name: Run bootstrap script tests
+        run: bash tests/bootstrap-deploy.test.sh
+
+  workflows:
+    name: actionlint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Lint workflows
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color
+
+  dockerfiles:
+    name: hadolint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Lint Dockerfiles
+        run: |
+          status=0
+          for f in dockerfiles/*.Dockerfile; do
+            echo "== $f"
+            docker run --rm -i hadolint/hadolint:v2.16.1 hadolint --failure-threshold error - < "$f" || status=1
+          done
+          exit "$status"
