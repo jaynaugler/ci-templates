@@ -1,0 +1,100 @@
+name: Reusable Docker Build & Coolify Deploy
+
+on:
+  workflow_call:
+    inputs:
+      image-name:
+        description: "Full GitLab Container Registry path (without tag)"
+        required: true
+        type: string
+      context:
+        description: "Docker build context directory"
+        required: false
+        type: string
+        default: "."
+      dockerfile:
+        description: "Path to Dockerfile"
+        required: false
+        type: string
+        default: "Dockerfile"
+      build-args:
+        description: "Newline-separated Docker build-args (KEY=VALUE)"
+        required: false
+        type: string
+        default: ""
+      target:
+        description: "Optional Dockerfile build stage target"
+        required: false
+        type: string
+        default: ""
+      deploy:
+        description: "Push image to GitLab CR and trigger Coolify deploy"
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      GITLAB_REGISTRY_USER:
+        required: true
+      GITLAB_REGISTRY_TOKEN:
+        required: true
+      TS_OAUTH_CLIENT_ID:
+        required: true
+      TS_OAUTH_SECRET:
+        required: true
+      VPS_TAILSCALE_IP:
+        required: true
+      COOLIFY_TOKEN:
+        required: true
+      COOLIFY_APP_UUID:
+        required: true
+
+jobs:
+  build-and-deploy:
+    name: Build Image & Deploy to Coolify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@v7
+
+      - name: Compute short commit SHA
+        run: echo "SHORT_SHA=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitLab Container Registry
+        if: inputs.deploy
+        uses: docker/login-action@v4
+        with:
+          registry: registry.gitlab.com
+          username: ${{ secrets.GITLAB_REGISTRY_USER }}
+          password: ${{ secrets.GITLAB_REGISTRY_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          target: ${{ inputs.target }}
+          build-args: ${{ inputs.build-args }}
+          push: ${{ inputs.deploy }}
+          tags: |
+            ${{ inputs.image-name }}:latest
+            ${{ inputs.image-name }}:sha-${{ env.SHORT_SHA }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Connect to Tailscale (ephemeral)
+        if: inputs.deploy
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+
+      - name: Trigger Coolify deployment
+        if: inputs.deploy
+        run: |
+          curl -fsS -X POST \
+            -H "Authorization: Bearer ${{ secrets.COOLIFY_TOKEN }}" \
+            "http://${{ secrets.VPS_TAILSCALE_IP }}:8000/api/v1/deploy?uuid=${{ secrets.COOLIFY_APP_UUID }}&force=true"
