@@ -88,6 +88,8 @@ bash tests/bootstrap-deploy.test.sh   # offline; no credentials or network neede
 
 CI (`.github/workflows/lint.yml`) runs ShellCheck, the test suite, actionlint and hadolint.
 
+Third-party actions are pinned to commit SHAs (with a `# vN` comment) so a moved tag can't run untrusted code with your secrets; Dependabot (`.github/dependabot.yml`) opens a weekly PR to keep them current.
+
 ## License
 
 [MIT](LICENSE)
