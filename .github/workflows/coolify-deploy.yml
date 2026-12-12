@@ -54,24 +54,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout caller repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Compute short commit SHA
         run: echo "SHORT_SHA=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Log in to GitLab Container Registry
         if: inputs.deploy
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: registry.gitlab.com
           username: ${{ secrets.GITLAB_REGISTRY_USER }}
           password: ${{ secrets.GITLAB_REGISTRY_TOKEN }}
 
       - name: Build and push image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: ${{ inputs.context }}
           file: ${{ inputs.dockerfile }}
@@ -86,7 +86,7 @@ jobs:
 
       - name: Connect to Tailscale (ephemeral)
         if: inputs.deploy
-        uses: tailscale/github-action@v4
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
@@ -94,7 +94,11 @@ jobs:
 
       - name: Trigger Coolify deployment
         if: inputs.deploy
+        env:
+          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+          VPS_TAILSCALE_IP: ${{ secrets.VPS_TAILSCALE_IP }}
+          COOLIFY_APP_UUID: ${{ secrets.COOLIFY_APP_UUID }}
         run: |
-          curl -fsS -X POST \
-            -H "Authorization: Bearer ${{ secrets.COOLIFY_TOKEN }}" \
-            "http://${{ secrets.VPS_TAILSCALE_IP }}:8000/api/v1/deploy?uuid=${{ secrets.COOLIFY_APP_UUID }}&force=true"
+          curl -fsS --max-time 30 --retry 3 --retry-delay 5 -X POST \
+            -H "Authorization: Bearer ${COOLIFY_TOKEN}" \
+            "http://${VPS_TAILSCALE_IP}:8000/api/v1/deploy?uuid=${COOLIFY_APP_UUID}&force=true"
