@@ -347,8 +347,11 @@ cmd_rotate() {
   write_vault
   scrub_secrets
   echo "Updated ${key} in ${VAULT_FILE}."
-  echo "Run '$(basename "$0") --secrets-only' for each repo to push the new value"
-  echo "(it leaves each repo's workflow untouched)."
+  if is_sensitive "$key" || [[ " ${SECRET_KEYS[*]} " == *" ${key} "* ]]; then
+      echo "Run '$(basename "$0") --secrets-only' for each repo to push the new secret."
+    else
+      echo "Run '$(basename "$0")' (or '--pr') on each repo to update ${WORKFLOW_PATH}."
+    fi
 }
 
 # --------------------------------------------------------- argument parse ---

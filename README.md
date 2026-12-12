@@ -76,6 +76,8 @@ scripts/bootstrap-deploy.sh --rotate COOLIFY_TOKEN   # change one vault entry
 
 To rotate a credential, run `--rotate KEY` once, then `--secrets-only` for each repo. `--secrets-only` is also the right mode for repos whose `deploy.yml` you've customized, since it never reads or replaces the workflow.
 
+Two vault entries are not secrets but feed the generated workflow: `CI_WORKFLOW_REF` and `GITLAB_USERNAME`. After changing either with `--rotate`, `--secrets-only` will not pick it up; run the script normally (or with `--pr`) on each repo to regenerate `deploy.yml`.
+
 Behaviour worth knowing:
 
 - The vault is fully decrypted and validated **before** anything is sent to GitHub, so a bad vault never leaves a repo half-configured.
