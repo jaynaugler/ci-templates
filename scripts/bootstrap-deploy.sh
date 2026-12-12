@@ -299,7 +299,7 @@ cmd_init() {
   echo
 
   clear_vault_vars
-  prompt_value CI_WORKFLOW_REF "Reusable workflow ref (e.g. user/ci-templates/.github/workflows/coolify-deploy.yml@v1)"
+  prompt_value CI_WORKFLOW_REF "Reusable workflow ref (e.g. user/ci-templates/.github/workflows/coolify-deploy.yml@v2)"
   prompt_value GITLAB_USERNAME "GitLab username (lowercase)"
   prompt_value GITLAB_REGISTRY_USER "GITLAB_REGISTRY_USER (gh-actions-push user)"
   prompt_value GITLAB_REGISTRY_TOKEN "GITLAB_REGISTRY_TOKEN"

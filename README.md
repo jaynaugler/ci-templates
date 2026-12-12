@@ -20,7 +20,7 @@ A caller workflow looks like this (the bootstrap script generates it for you):
 ```yaml
 jobs:
   deploy:
-    uses: OWNER/ci-templates/.github/workflows/coolify-deploy.yml@v1
+    uses: OWNER/ci-templates/.github/workflows/coolify-deploy.yml@v2
     with:
       image-name: registry.gitlab.com/<gitlab-user>/containers/<name>
       deploy: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
