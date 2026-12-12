@@ -75,13 +75,50 @@ is_sensitive() {
 
 to_lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 
+no_input_error() {
+  echo "Error: no input available (this script needs an interactive terminal or piped answers)." >&2
+  exit 1
+}
+
+# ask VAR PROMPT [silent]: read one line into VAR; fail clearly on EOF.
+ask() {
+  local __name="$1" __prompt="$2" __mode="${3:-}" __reply
+  if [[ "$__mode" == "silent" ]]; then
+    read -r -s -p "$__prompt" __reply || no_input_error
+    echo
+  else
+    read -r -p "$__prompt" __reply || no_input_error
+  fi
+  printf -v "$__name" '%s' "$__reply"
+}
+
+# gh_call CMD...: run a command capturing stdout in GH_OUT and stderr in
+# GH_ERR separately (so warnings on stderr never pollute parsed output).
+# Returns the command's exit status.
+gh_call() {
+  local errfile rc=0
+  errfile="$(mktemp)"
+  GH_OUT="$("$@" 2>"$errfile")" || rc=$?
+  GH_ERR="$(cat "$errfile")"
+  rm -f "$errfile"
+  return "$rc"
+}
+
+# Tailscale CGNAT range: 100.64.0.0/10 (100.64.0.0 - 100.127.255.255).
+valid_tailscale_ip() {
+  local a b c d
+  [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  a=$((10#${BASH_REMATCH[1]})); b=$((10#${BASH_REMATCH[2]}))
+  c=$((10#${BASH_REMATCH[3]})); d=$((10#${BASH_REMATCH[4]}))
+  (( a == 100 && b >= 64 && b <= 127 && c <= 255 && d <= 255 ))
+}
+
 # Validate the vault variables currently set in the environment.
 # Prints every problem found and returns non-zero if there were any.
 validate_vault_vars() {
   local status=0 key val
   local re_ref='^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml@[A-Za-z0-9_./-]+$'
   local re_user='^[a-z0-9_.-]+$'
-  local re_ip='^100\.([0-9]{1,3}\.){2}[0-9]{1,3}$'
 
   for key in "${META_KEYS[@]}" "${SECRET_KEYS[@]}"; do
     val="${!key-}"
@@ -102,8 +139,8 @@ validate_vault_vars() {
     echo "  - GITLAB_USERNAME may only contain a-z, 0-9, '_', '.', '-'" >&2
     status=1
   fi
-  if [[ -n "${VPS_TAILSCALE_IP-}" && ! "$VPS_TAILSCALE_IP" =~ $re_ip ]]; then
-    echo "  - VPS_TAILSCALE_IP must be a Tailscale address (100.x.x.x)" >&2
+  if [[ -n "${VPS_TAILSCALE_IP-}" ]] && ! valid_tailscale_ip "$VPS_TAILSCALE_IP"; then
+    echo "  - VPS_TAILSCALE_IP must be a Tailscale address (100.64.0.0/10, e.g. 100.101.102.103)" >&2
     status=1
   fi
   return "$status"
@@ -127,14 +164,12 @@ scrub_secrets() {
 # Prompt for one vault entry (silently for tokens/secrets) into the variable
 # of the same name.
 prompt_value() {
-  local key="$1" label="$2" val
+  local key="$1" label="$2"
   if is_sensitive "$key"; then
-    read -r -s -p "${label}: " val
-    echo
+    ask "$key" "${label}: " silent
   else
-    read -r -p "${label}: " val
+    ask "$key" "${label}: "
   fi
-  printf -v "$key" '%s' "$val"
 }
 
 # Decrypt the vault and load every entry into same-named variables. Unknown
@@ -185,6 +220,7 @@ write_vault() {
 
 parse_repo_slug() {
   local input="$1"
+  input="${input%/}"
   input="${input%.git}"
   input="${input%/}"
   input="${input#git@github.com:}"
@@ -199,7 +235,7 @@ parse_repo_slug() {
 cmd_init() {
   local reply
   if [[ -f "$VAULT_FILE" ]]; then
-    read -r -p "A vault already exists at ${VAULT_FILE}. Replace it? [y/N] " reply
+    ask reply "A vault already exists at ${VAULT_FILE}. Replace it? [y/N] "
     if [[ ! "$reply" =~ ^[Yy]$ ]]; then
       echo "Aborted; existing vault left untouched." >&2
       exit 1
@@ -245,7 +281,9 @@ cmd_rotate() {
 
   load_vault
   prompt_value "$key" "New value for ${key}"
-  [[ "$key" == "GITLAB_USERNAME" ]] && GITLAB_USERNAME="$(to_lower "$GITLAB_USERNAME")"
+  if [[ "$key" == "GITLAB_USERNAME" ]]; then
+    GITLAB_USERNAME="$(to_lower "$GITLAB_USERNAME")"
+  fi
 
   if ! validate_vault_vars; then
     echo "Error: vault would be invalid (listed above). Nothing was written." >&2
@@ -270,12 +308,20 @@ ROTATE_KEY=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --init)
+      if [[ "$MODE" != "run" ]]; then
+        echo "Error: --init and --rotate are mutually exclusive." >&2
+        exit 1
+      fi
       MODE="init"
       ;;
     --rotate)
       if [[ $# -lt 2 ]]; then
         echo "Error: --rotate needs a KEY argument." >&2
         usage >&2
+        exit 1
+      fi
+      if [[ "$MODE" != "run" ]]; then
+        echo "Error: --init and --rotate are mutually exclusive." >&2
         exit 1
       fi
       MODE="rotate"
@@ -304,6 +350,11 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
+if [[ "$MODE" != "run" && ( "$DRY_RUN" == "true" || "$USE_PR" == "true" || "$ASSUME_YES" == "true" ) ]]; then
+  echo "Error: --dry-run, --pr and --yes only apply when pushing to a repo, not with --${MODE}." >&2
+  exit 1
+fi
+
 case "$MODE" in
   init)
     cmd_init
@@ -331,25 +382,27 @@ if [[ "$DRY_RUN" == "false" && "$GH_AUTHED" == "false" ]]; then
   exit 1
 fi
 
-read -r -p "GitHub repo URL (SSH, HTTPS, or owner/repo): " RAW_REPO
+ask RAW_REPO "GitHub repo URL (SSH, HTTPS, or owner/repo): "
 REPO_SLUG="$(parse_repo_slug "$RAW_REPO")"
 
-if [[ ! "$REPO_SLUG" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+if [[ ! "$REPO_SLUG" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ \
+      || "${REPO_SLUG%%/*}" =~ ^\.+$ || "${REPO_SLUG##*/}" =~ ^\.+$ ]]; then
   echo "Error: Could not parse 'owner/repo' from '$RAW_REPO'." >&2
   exit 1
 fi
 
 REPO_NAME_LOWER="$(to_lower "${REPO_SLUG##*/}")"
 
-read -r -p "Coolify App UUID: " COOLIFY_UUID
+ask COOLIFY_UUID "Coolify App UUID: "
 if [[ ! "$COOLIFY_UUID" =~ ^[A-Za-z0-9_-]{8,64}$ ]]; then
   echo "Error: Coolify App UUID must be 8-64 characters of letters, digits, '-' or '_'." >&2
   exit 1
 fi
 
-read -r -p "GitLab container image sub-name [${REPO_NAME_LOWER}]: " IMAGE_SUBNAME
+ask IMAGE_SUBNAME "GitLab container image sub-name [${REPO_NAME_LOWER}]: "
 IMAGE_SUBNAME="$(to_lower "${IMAGE_SUBNAME:-$REPO_NAME_LOWER}")"
-if [[ ! "$IMAGE_SUBNAME" =~ ^[a-z0-9][a-z0-9_./-]*$ ]]; then
+re_image_component='[a-z0-9]+([._-][a-z0-9]+)*'
+if [[ ! "$IMAGE_SUBNAME" =~ ^${re_image_component}(/${re_image_component})*$ ]]; then
   echo "Error: image sub-name '${IMAGE_SUBNAME}' is not a valid container image name." >&2
   exit 1
 fi
@@ -371,14 +424,36 @@ fi
 
 IMAGE_NAME="registry.gitlab.com/${GITLAB_USERNAME}/containers/${IMAGE_SUBNAME}"
 
+# Resolve the repo's real default branch first: the generated workflow's
+# triggers and deploy guard must use it (not a hard-coded "main").
+DEFAULT_BRANCH=""
+EXISTING_NOTE=""
+if [[ "$GH_AUTHED" == "true" ]]; then
+  if gh_call gh api "repos/${REPO_SLUG}" --jq '.default_branch'; then
+    DEFAULT_BRANCH="$GH_OUT"
+  elif [[ "$DRY_RUN" == "true" ]]; then
+    EXISTING_NOTE="could not read repo ${REPO_SLUG} (${GH_ERR}); assuming default branch 'main'"
+  else
+    echo "Error: could not read repo ${REPO_SLUG}: ${GH_ERR}" >&2
+    exit 1
+  fi
+else
+  EXISTING_NOTE="GitHub CLI not authenticated; skipped checking the repo (assuming default branch 'main')"
+fi
+if [[ -n "$DEFAULT_BRANCH" && ! "$DEFAULT_BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+  echo "Error: unexpected default branch name '${DEFAULT_BRANCH}'." >&2
+  exit 1
+fi
+TEMPLATE_BRANCH="${DEFAULT_BRANCH:-main}"
+
 WORKFLOW_YAML=$(cat <<'EOF'
 name: Build and Deploy
 
 on:
   push:
-    branches: ["main"]
+    branches: ["__DEFAULT_BRANCH__"]
   pull_request:
-    branches: ["main"]
+    branches: ["__DEFAULT_BRANCH__"]
   workflow_dispatch:
 
 permissions:
@@ -393,7 +468,7 @@ jobs:
     uses: __CI_WORKFLOW_REF__
     with:
       image-name: __IMAGE_NAME__
-      deploy: ${{ github.event_name != 'pull_request' }}
+      deploy: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/__DEFAULT_BRANCH__' }}
     secrets:
       GITLAB_REGISTRY_USER: ${{ secrets.GITLAB_REGISTRY_USER }}
       GITLAB_REGISTRY_TOKEN: ${{ secrets.GITLAB_REGISTRY_TOKEN }}
@@ -407,34 +482,19 @@ EOF
 
 WORKFLOW_YAML="${WORKFLOW_YAML//__CI_WORKFLOW_REF__/${CI_WORKFLOW_REF}}"
 WORKFLOW_YAML="${WORKFLOW_YAML//__IMAGE_NAME__/${IMAGE_NAME}}"
+WORKFLOW_YAML="${WORKFLOW_YAML//__DEFAULT_BRANCH__/${TEMPLATE_BRANCH}}"
 
 # Inspect the target repo's current deploy.yml (before changing anything), so
 # replacing it is a visible, confirmed decision rather than a silent overwrite.
 #   WORKFLOW_ACTION: create | replace | skip (already identical)
 WORKFLOW_ACTION="create"
-EXISTING_NOTE=""
-DEFAULT_BRANCH=""
 EXISTING_SHA=""
 EXISTING_CONTENT=""
 
-if [[ "$GH_AUTHED" == "true" ]]; then
-  if ! DEFAULT_BRANCH="$(gh api "repos/${REPO_SLUG}" --jq '.default_branch' 2>&1)"; then
-    if [[ "$DRY_RUN" == "true" ]]; then
-      EXISTING_NOTE="could not read repo ${REPO_SLUG}: ${DEFAULT_BRANCH}"
-      DEFAULT_BRANCH=""
-    else
-      echo "Error: could not read repo ${REPO_SLUG}: ${DEFAULT_BRANCH}" >&2
-      exit 1
-    fi
-  fi
-else
-  EXISTING_NOTE="GitHub CLI not authenticated; skipped checking for an existing ${WORKFLOW_PATH}"
-fi
-
 if [[ -n "$DEFAULT_BRANCH" ]]; then
-  if lookup="$(gh api "repos/${REPO_SLUG}/contents/${WORKFLOW_PATH}?ref=${DEFAULT_BRANCH}" \
-      --jq '.sha + " " + (.content | gsub("\n"; ""))' 2>&1)"; then
-    read -r EXISTING_SHA existing_b64 <<< "$lookup"
+  if gh_call gh api "repos/${REPO_SLUG}/contents/${WORKFLOW_PATH}?ref=${DEFAULT_BRANCH}" \
+      --jq '.sha + " " + (.content | gsub("\n"; ""))'; then
+    read -r EXISTING_SHA existing_b64 <<< "$GH_OUT"
     EXISTING_CONTENT="$(printf '%s' "$existing_b64" | base64 -d)"
     if [[ "$EXISTING_CONTENT" == "$WORKFLOW_YAML" ]]; then
       WORKFLOW_ACTION="skip"
@@ -443,12 +503,12 @@ if [[ -n "$DEFAULT_BRANCH" ]]; then
       WORKFLOW_ACTION="replace"
       EXISTING_NOTE="${WORKFLOW_PATH} already exists on ${DEFAULT_BRANCH} and DIFFERS"
     fi
-  elif [[ "$lookup" == *"404"* ]]; then
+  elif [[ "$GH_ERR" == *"HTTP 404"* ]]; then
     EXISTING_NOTE="${WORKFLOW_PATH} does not exist on ${DEFAULT_BRANCH}; it will be created"
   elif [[ "$DRY_RUN" == "true" ]]; then
-    EXISTING_NOTE="could not check for an existing ${WORKFLOW_PATH}: ${lookup}"
+    EXISTING_NOTE="could not check for an existing ${WORKFLOW_PATH}: ${GH_ERR}"
   else
-    echo "Error: could not check for an existing ${WORKFLOW_PATH}: ${lookup}" >&2
+    echo "Error: could not check for an existing ${WORKFLOW_PATH}: ${GH_ERR}" >&2
     exit 1
   fi
 fi
@@ -463,11 +523,22 @@ fi
 
 if [[ "$DRY_RUN" == "false" && "$WORKFLOW_ACTION" == "replace" \
       && "$USE_PR" == "false" && "$ASSUME_YES" == "false" ]]; then
-  read -r -p "Replace ${WORKFLOW_PATH} on ${REPO_SLUG}@${DEFAULT_BRANCH}? [y/N] " reply
+  ask reply "Replace ${WORKFLOW_PATH} on ${REPO_SLUG}@${DEFAULT_BRANCH}? [y/N] "
   if [[ ! "$reply" =~ ^[Yy]$ ]]; then
     echo "Aborted before changing anything." >&2
     exit 1
   fi
+fi
+
+# --pr preflight: resolve the base commit now, BEFORE any secret is pushed, so
+# a failure here (e.g. an empty repo) leaves the repo untouched.
+BASE_SHA=""
+if [[ "$DRY_RUN" == "false" && "$USE_PR" == "true" && "$WORKFLOW_ACTION" != "skip" ]]; then
+  if ! gh_call gh api "repos/${REPO_SLUG}/git/ref/heads/${DEFAULT_BRANCH}" --jq '.object.sha'; then
+    echo "Error: could not read the ${DEFAULT_BRANCH} ref of ${REPO_SLUG} (is the repo empty?): ${GH_ERR}" >&2
+    exit 1
+  fi
+  BASE_SHA="$GH_OUT"
 fi
 
 echo
@@ -511,12 +582,19 @@ if [[ "$WORKFLOW_ACTION" != "skip" ]]; then
 
   if [[ "$USE_PR" == "true" ]]; then
     TARGET_BRANCH="$PR_BRANCH"
-    BASE_SHA="$(gh api "repos/${REPO_SLUG}/git/ref/heads/${DEFAULT_BRANCH}" --jq '.object.sha')"
-    if ! gh api --method POST "repos/${REPO_SLUG}/git/refs" \
-        -f "ref=refs/heads/${PR_BRANCH}" -f "sha=${BASE_SHA}" --silent 2>/dev/null; then
+    if gh_call gh api --method POST "repos/${REPO_SLUG}/git/refs" \
+        -f "ref=refs/heads/${PR_BRANCH}" -f "sha=${BASE_SHA}" --silent; then
+      :
+    elif [[ "$GH_ERR" == *"Reference already exists"* ]]; then
       echo "  Branch ${PR_BRANCH} already exists; updating it."
-      FILE_SHA="$(gh api "repos/${REPO_SLUG}/contents/${WORKFLOW_PATH}?ref=${PR_BRANCH}" \
-        --jq '.sha' 2>/dev/null || true)"
+      FILE_SHA=""
+      if gh_call gh api "repos/${REPO_SLUG}/contents/${WORKFLOW_PATH}?ref=${PR_BRANCH}" --jq '.sha'; then
+        FILE_SHA="$GH_OUT"
+      fi
+    else
+      echo "Error: could not create branch ${PR_BRANCH}: ${GH_ERR}" >&2
+      echo "  Secrets were already set; re-running is safe." >&2
+      exit 1
     fi
   fi
 
@@ -535,7 +613,11 @@ if [[ "$WORKFLOW_ACTION" != "skip" ]]; then
   echo
   echo "Pushing ${WORKFLOW_PATH} to ${REPO_SLUG} (${TARGET_BRANCH})..."
   if ! gh api "${API_ARGS[@]}" --silent; then
-    echo "Error: could not write ${WORKFLOW_PATH}. If ${DEFAULT_BRANCH} is protected, re-run with --pr." >&2
+    echo "Error: could not write ${WORKFLOW_PATH} to ${TARGET_BRANCH}." >&2
+    echo "  Secrets were already set; re-running is safe." >&2
+    if [[ "$USE_PR" == "false" ]]; then
+      echo "  If ${DEFAULT_BRANCH} is protected, re-run with --pr." >&2
+    fi
     exit 1
   fi
 
